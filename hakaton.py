@@ -1,195 +1,212 @@
-# ====================================================================
-# ИССЛЕДОВАНИЕ МИНИМАЛЬНОЙ ВЫБОРКИ ДЛЯ АВТОКОДИРОВЩИКА
-# ЗАГРУЗКА ИЗ NetCDF (С АВТОПОИСКОМ) ИЛИ СИНТЕТИКА
-# ====================================================================
+# =====================================================================
+# ПОТОКОВАЯ ОПТИМИЗАЦИЯ .NC → .ZARR (с align_chunks=True)
+# =====================================================================
+
+!pip install -q xarray netCDF4 zarr dask gcsfs
+
+import xarray as xr
+import os
+import time
+import numpy as np
+import dask
+from dask.diagnostics import ProgressBar
 from google.colab import drive
 drive.mount('/content/drive')
+
+# ========== НАСТРОЙКИ ==========
+INPUT_PATH = '/content/drive/My Drive/era5_28ch_2014_2019_0p5.nc'
+OUTPUT_NAME = 'optimized_' + os.path.basename(INPUT_PATH).replace('.nc', '.zarr')
+OUTPUT_PATH = os.path.join(os.path.dirname(INPUT_PATH), OUTPUT_NAME)
+
+COMPRESSION_LEVEL = 5
+CHUNK_TIME = 100
+CHUNK_LAT = 180
+CHUNK_LON = 180
+CONVERT_TO_FLOAT32 = True
+COARSEN_FACTOR = 1
+# ================================
+
+print(f"📂 Исходный файл: {INPUT_PATH}")
+print(f"📁 Оптимизированный Zarr: {OUTPUT_PATH}")
+
+# --- 1. Открываем с чанками, совпадающими с будущей записью ---
+# Чтобы избежать предупреждения о несовпадении чанков, задаём те же размеры.
+print("⏳ Открытие файла с чанками...")
+ds = xr.open_dataset(
+    INPUT_PATH,
+    chunks={
+        'time': CHUNK_TIME,
+        'latitude': CHUNK_LAT,
+        'longitude': CHUNK_LON,
+        'channel': 28   # если есть размерность channel, укажем её
+    }
+)
+
+# --- 2. Уменьшаем разрешение (если нужно) ---
+if COARSEN_FACTOR > 1:
+    print(f"⏳ Уменьшение разрешения в {COARSEN_FACTOR} раза...")
+    ds = ds.coarsen(latitude=COARSEN_FACTOR, longitude=COARSEN_FACTOR, boundary='trim').mean()
+
+# --- 3. Конвертация в float32 ---
+if CONVERT_TO_FLOAT32:
+    print("⏳ Конвертация float64 → float32...")
+    for var in ds.data_vars:
+        if ds[var].dtype == 'float64':
+            ds[var] = ds[var].astype('float32')
+
+# --- 4. Настройка кодировки для Zarr ---
+encoding = {}
+for var in ds.data_vars:
+    dims = ds[var].dims
+    chunks = []
+    for dim in dims:
+        if dim == 'time':
+            chunks.append(CHUNK_TIME)
+        elif dim == 'latitude':
+            chunks.append(CHUNK_LAT)
+        elif dim == 'longitude':
+            chunks.append(CHUNK_LON)
+        else:
+            # Для остальных размерностей используем полный размер
+            chunks.append(ds[var].sizes[dim])
+    encoding[var] = {'chunks': tuple(chunks)}
+    print(f"   {var}: dims={dims}, chunks={tuple(chunks)}")
+
+print("📦 Начинаем запись в Zarr с выравниванием чанков...")
+start = time.time()
+
+with ProgressBar():
+    ds.to_zarr(
+        OUTPUT_PATH,
+        mode='w',
+        encoding=encoding,
+        compute=True,
+        align_chunks=True   # <--- ключевой параметр, разрешает перестройку чанков
+    )
+
+elapsed = time.time() - start
+print(f"✅ Запись завершена за {elapsed/60:.1f} мин.")
+
+# --- 5. Размер ---
+total_size = 0
+for dirpath, dirnames, filenames in os.walk(OUTPUT_PATH):
+    for f in filenames:
+        fp = os.path.join(dirpath, f)
+        total_size += os.path.getsize(fp)
+size_gb = total_size / (1024**3)
+print(f"💾 Размер архива: {size_gb:.2f} ГБ")
+
+# --- 6. Проверка ---
+print("🔍 Проверка целостности...")
+test_ds = xr.open_zarr(OUTPUT_PATH)
+print("✅ Zarr успешно открыт.")
+print(f"   Размеры: {dict(test_ds.dims)}")
+test_ds.close()
+
+print("\n🎉 Готово! Оптимизированный файл в формате Zarr лежит рядом с исходным.")
+from google.colab import drive
+drive.mount('/content/drive')
+# ====================================================================
+# МИНИМАЛЬНОЕ ИССЛЕДОВАНИЕ АВТОКОДИРОВЩИКА (для стабильной работы)
+# Данные: синтетические, 64x64, 8 каналов, 2000 образцов
+# Модель: лёгкая, обучение на CPU за 5 минут
+# ====================================================================
+
 import torch
 import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 from torch.utils.data import DataLoader, TensorDataset
-import xarray as xr
 import os
-import glob
 import warnings
 warnings.filterwarnings('ignore')
 
 # ----------------------------------------------
-# 1. НАСТРОЙКИ
+# 1. НАСТРОЙКИ (максимально экономичные)
 # ----------------------------------------------
 class Config:
-    # Путь к файлу — можно оставить как есть, но код попытается найти его автоматически
-    DATA_PATH = '/content/drive/My Drive/era5_28ch_2014_2019_0p5.nc'
+    # Размеры данных (маленькие, чтобы быстро)
+    IN_CHANNELS = 8          # только поверхностные поля (t2m, mslp и др.)
+    IMG_SIZE = 64            # 64x64 — быстро и наглядно
+    TOTAL_SAMPLES = 2000     # всего данных
     
-    LATENT_SPATIAL = 4
-    LATENT_DIM = 128
-    BATCH_SIZE = 16
-    EPOCHS = 30
+    # Модель (маленькая)
+    LATENT_SPATIAL = 2       # 2x2 после пулинга
+    LATENT_DIM = 32          # сильное сжатие (64*64*8 / 32 = 1024x)
+    BASE_FILTERS = 8         # очень мало фильтров
+    
+    # Обучение
+    BATCH_SIZE = 32
+    EPOCHS = 10              # мало эпох для скорости
     VAL_SPLIT = 0.2
     DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
-    SAMPLE_SIZES = [100, 500, 1000, 2000]
-    RUNS_PER_SETTING = 2
-    OUTPUT_DIR = './ae_results'
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    SAMPLE_SIZES = [50, 200, 500]   # маленькие выборки
+    RUNS_PER_SETTING = 1
+    PATIENCE = 2
     
-    # Флаг: использовать синтетику, если файл не найден
-    USE_SYNTHETIC_IF_MISSING = True   # если True, то при отсутствии файла генерируем синтетику
+    OUTPUT_DIR = './ae_light'
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    np.random.seed(42)
+    torch.manual_seed(42)
 
 cfg = Config()
 print(f"🚀 Устройство: {cfg.DEVICE}")
 
 # ----------------------------------------------
-# 2. ПОДКЛЮЧЕНИЕ DRIVE И ПОИСК ФАЙЛА
+# 2. ГЕНЕРАЦИЯ СИНТЕТИЧЕСКИХ ДАННЫХ
 # ----------------------------------------------
-def find_netcdf_file(path):
-    """Проверяет, существует ли файл. Если нет — ищет .nc в папке 'My Drive'."""
-    if os.path.exists(path):
-        return path
-    print(f"⚠️ Файл не найден по пути: {path}")
-    # Попробуем найти любой .nc файл в папке My Drive
-    drive_root = '/content/drive/My Drive/'
-    if os.path.exists(drive_root):
-        nc_files = glob.glob(os.path.join(drive_root, '*.nc'))
-        if nc_files:
-            print(f"🔍 Найдены .nc-файлы в Google Drive: {nc_files}")
-            # Берём первый
-            return nc_files[0]
-    return None
-
-# Пытаемся подключить диск (если ещё не подключён)
-try:
-    from google.colab import drive
-    drive.mount('/content/drive')
-except ImportError:
-    print("Не Colab-среда, пропускаем монтирование диска.")
-
-# Ищем файл
-file_path = find_netcdf_file(cfg.DATA_PATH)
-
-# ----------------------------------------------
-# 3. ЗАГРУЗКА ДАННЫХ (NetCDF или синтетика)
-# ----------------------------------------------
-def load_netcdf(path):
-    print(f"📂 Загрузка данных из {path} ...")
-    ds = xr.open_dataset(path)
-    if 'weather' in ds.data_vars:
-        data_array = ds['weather'].values
-    else:
-        # Объединяем все переменные, кроме координат
-        vars_to_stack = [var for var in ds.data_vars if var not in ['time', 'latitude', 'longitude', 'level']]
-        if not vars_to_stack:
-            raise ValueError("Не найдено переменных для объединения.")
-        stacked = xr.concat([ds[var] for var in vars_to_stack], dim='channel')
-        data_array = stacked.values
-    data = data_array.astype(np.float32)
-    if data.ndim != 4:
-        raise ValueError(f"Ожидается 4 измерения, получено {data.ndim}")
-    data = np.nan_to_num(data, nan=0.0)
-    # Нормализация
-    for c in range(data.shape[1]):
-        mean = data[:, c, :, :].mean()
-        std = data[:, c, :, :].std() + 1e-8
-        data[:, c, :, :] = (data[:, c, :, :] - mean) / std
-    tensor = torch.tensor(data, dtype=torch.float32)
-    print(f"✅ Данные загружены. Форма: {tensor.shape}")
-    return tensor
-
-def generate_synthetic_data(n_samples, n_channels, h, w, noise=0.3):
-    """Генератор синтетических данных (запасной вариант)"""
-    print(f"⏳ Генерируем {n_samples} синтетических образцов...")
-    data = np.zeros((n_samples, n_channels, h, w), dtype=np.float32)
+def generate_data(n, c, h, w):
+    """Быстрая генерация с пространственной структурой"""
+    data = np.zeros((n, c, h, w), dtype=np.float32)
     x = np.linspace(-1, 1, w)
     y = np.linspace(-1, 1, h)
     xx, yy = np.meshgrid(x, y)
-    for i in range(n_samples):
-        freq_x = np.random.uniform(0.5, 2.0)
-        freq_y = np.random.uniform(0.5, 2.0)
-        phase_x = np.random.uniform(0, 2*np.pi)
-        phase_y = np.random.uniform(0, 2*np.pi)
-        amp = np.random.uniform(0.5, 1.5)
-        pattern =amp * np.sin(2*np.pi * (freq_x * xx + phase_x)) * np.cos(2*np.pi * (freq_y * yy + phase_y))
-        pattern += np.random.randn(h, w) * noise
-        for c in range(n_channels):
-            shift = np.random.randn() * 0.5
-            scale = np.random.uniform(0.8, 1.2)
-            data[i, c] = (pattern * scale + shift)
-    for c in range(n_channels):
-        mean = data[:, c, :, :].mean()
-        std = data[:, c, :, :].std() + 1e-8
-        data[:, c, :, :] = (data[:, c, :, :] - mean) / std
+    for i in range(n):
+        # случайный паттерн
+        freq = np.random.uniform(0.3, 1.2)
+        phase = np.random.uniform(0, 2*np.pi)
+        pattern = np.sin(2*np.pi * (freq * (xx + yy) + phase))
+        pattern += 0.3 * np.random.randn(h, w)
+        for ch in range(c):
+            data[i, ch] = pattern * np.random.uniform(0.8, 1.2) + np.random.randn() * 0.2
+    # нормализация по каналам
+    for ch in range(c):
+        m = data[:, ch, :, :].mean()
+        s = data[:, ch, :, :].std() + 1e-8
+        data[:, ch, :, :] = (data[:, ch, :, :] - m) / s
     return torch.tensor(data, dtype=torch.float32)
 
-# Определяем, загружать ли реальные данные или генерировать синтетику
-if file_path is not None:
-    try:
-        full_data = load_netcdf(file_path)
-        print("✅ Используются реальные данные из NetCDF.")
-        data_source = 'netcdf'
-    except Exception as e:
-        print(f"❌ Ошибка загрузки NetCDF: {e}")
-        if cfg.USE_SYNTHETIC_IF_MISSING:
-            print("Переключаемся на синтетические данные...")
-            # Используем параметры из конфига (или задаём разумные)
-            # Мы не знаем размерность, задаём стандартную: 11 каналов, 64x64
-            cfg.IN_CHANNELS = 11
-            cfg.IMG_HEIGHT = 64
-            cfg.IMG_WIDTH = 64
-            max_samples = max(cfg.SAMPLE_SIZES) * 2
-            full_data = generate_synthetic_data(max_samples, cfg.IN_CHANNELS, cfg.IMG_HEIGHT, cfg.IMG_WIDTH)
-            data_source = 'synthetic'
-        else:
-            raise
-else:
-    if cfg.USE_SYNTHETIC_IF_MISSING:
-        print("Файл не найден. Используем синтетические данные.")
-        cfg.IN_CHANNELS = 11
-        cfg.IMG_HEIGHT = 64
-        cfg.IMG_WIDTH = 64
-        max_samples = max(cfg.SAMPLE_SIZES) * 2
-        full_data = generate_synthetic_data(max_samples, cfg.IN_CHANNELS, cfg.IMG_HEIGHT, cfg.IMG_WIDTH)
-        data_source = 'synthetic'
-    else:
-        raise FileNotFoundError(f"Файл {cfg.DATA_PATH} не найден, и синтетика отключена.")
-
-# Обновляем параметры конфигурации (если они не были установлены)
-if not hasattr(cfg, 'IN_CHANNELS'):
-    cfg.IN_CHANNELS = full_data.shape[1]
-if not hasattr(cfg, 'IMG_HEIGHT'):
-    cfg.IMG_HEIGHT = full_data.shape[2]
-if not hasattr(cfg, 'IMG_WIDTH'):
-    cfg.IMG_WIDTH = full_data.shape[3]
-
-print(f"📦 Вход: {cfg.IN_CHANNELS} каналов, размер {cfg.IMG_HEIGHT}x{cfg.IMG_WIDTH}")
-print(f"📊 Всего временных срезов: {full_data.shape[0]}")
+full_data = generate_data(cfg.TOTAL_SAMPLES, cfg.IN_CHANNELS, cfg.IMG_SIZE, cfg.IMG_SIZE)
+total = full_data.shape[0]
+print(f"✅ Данные: {full_data.shape}")
 
 # ----------------------------------------------
-# 4. АРХИТЕКТУРА АВТОКОДИРОВЩИКА
+# 3. ЛЁГКАЯ МОДЕЛЬ
 # ----------------------------------------------
-class Autoencoder(nn.Module):
+class TinyAutoencoder(nn.Module):
     def __init__(self):
         super().__init__()
         self.latent_spatial = cfg.LATENT_SPATIAL
-        self.h = cfg.IMG_HEIGHT
-        self.w = cfg.IMG_WIDTH
+        self.h = self.w = cfg.IMG_SIZE
+        f = cfg.BASE_FILTERS
         self.encoder = nn.Sequential(
-            nn.Conv2d(cfg.IN_CHANNELS, 64, kernel_size=4, stride=2, padding=1),
+            nn.Conv2d(cfg.IN_CHANNELS, f, 4, 2, 1),
             nn.ReLU(),
-            nn.Conv2d(64, 128, kernel_size=4, stride=2, padding=1),
+            nn.Conv2d(f, f*2, 4, 2, 1),
             nn.ReLU(),
-            nn.Conv2d(128, 256, kernel_size=4, stride=2, padding=1),
+            nn.Conv2d(f*2, f*4, 4, 2, 1),
             nn.ReLU(),
             nn.AdaptiveAvgPool2d((self.latent_spatial, self.latent_spatial))
         )
-        self.enc_flat = 256 * self.latent_spatial * self.latent_spatial
-        self.fc = nn.Linear(self.enc_flat, cfg.LATENT_DIM)
-        self.fc_decode = nn.Linear(cfg.LATENT_DIM, 256 * self.latent_spatial * self.latent_spatial)
+        flat = f*4 * self.latent_spatial * self.latent_spatial
+        self.fc = nn.Linear(flat, cfg.LATENT_DIM)
+        self.fc_decode = nn.Linear(cfg.LATENT_DIM, flat)
         self.decoder = nn.Sequential(
-            nn.ConvTranspose2d(256, 128, kernel_size=4, stride=2, padding=1),
+            nn.ConvTranspose2d(f*4, f*2, 4, 2, 1),
             nn.ReLU(),
-            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),
+            nn.ConvTranspose2d(f*2, f, 4, 2, 1),
             nn.ReLU(),
-            nn.ConvTranspose2d(64, cfg.IN_CHANNELS, kernel_size=4, stride=2, padding=1),
+            nn.ConvTranspose2d(f, cfg.IN_CHANNELS, 4, 2, 1),
             nn.Tanh()
         )
     
@@ -198,20 +215,19 @@ class Autoencoder(nn.Module):
         x = x.view(x.size(0), -1)
         z = self.fc(x)
         z = self.fc_decode(z)
-        z = z.view(-1, 256, self.latent_spatial, self.latent_spatial)
+        z = z.view(-1, cfg.BASE_FILTERS*4, self.latent_spatial, self.latent_spatial)
         z = self.decoder(z)
-        z = nn.functional.interpolate(z, size=(self.h, self.w), mode='bilinear', align_corners=False)
+        z = nn.functional.interpolate(z, size=(self.h, self.w),mode='bilinear', align_corners=False)
         return z
 
 # ----------------------------------------------
-#5. ОБУЧЕНИЕ
+# 4. ФУНКЦИЯ ОБУЧЕНИЯ (одна модель)
 # ----------------------------------------------
-def train_one_model(train_loader, val_loader):
-    model = Autoencoder().to(cfg.DEVICE)
+def train_one(train_loader, val_loader):
+    model = TinyAutoencoder().to(cfg.DEVICE)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    best_val_loss = float('inf')
+    best_loss = float('inf')
     wait = 0
-    patience = 5
     for epoch in range(cfg.EPOCHS):
         model.train()
         train_loss = 0
@@ -224,6 +240,7 @@ def train_one_model(train_loader, val_loader):
             optimizer.step()
             train_loss += loss.item()
         train_loss /= len(train_loader)
+        # валидация
         model.eval()
         val_loss = 0
         with torch.no_grad():
@@ -233,13 +250,13 @@ def train_one_model(train_loader, val_loader):
                 loss = nn.MSELoss()(recon, x)
                 val_loss += loss.item()
         val_loss /= len(val_loader)
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
+        if val_loss < best_loss:
+            best_loss = val_loss
             best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
             wait = 0
         else:
             wait += 1
-            if wait >= patience:
+            if wait >= cfg.PATIENCE:
                 break
     model.load_state_dict(best_state)
     model.to(cfg.DEVICE)
@@ -249,17 +266,15 @@ def train_one_model(train_loader, val_loader):
         recon = model(all_x)
         mse = nn.MSELoss()(recon, all_x).item()
         mae = nn.L1Loss()(recon, all_x).item()
-    return mse, mae
+    return mse, mae, model
 
 # ----------------------------------------------
-# 6. ЗАПУСК ЭКСПЕРИМЕНТА
+# 5. ЗАПУСК ЭКСПЕРИМЕНТА
 # ----------------------------------------------
 results = []
-total = full_data.shape[0]
 print("\n🔬 Запуск исследования...")
 for n_train in cfg.SAMPLE_SIZES:
     if n_train > total:
-        print(f"⚠️ Пропускаем {n_train} (доступно {total})")
         continue
     print(f"\n📊 Размер выборки: {n_train}")
     mse_list, mae_list = [], []
@@ -272,7 +287,7 @@ for n_train in cfg.SAMPLE_SIZES:
         val_data = subset[:n_val]
         train_loader = DataLoader(TensorDataset(train_data), batch_size=cfg.BATCH_SIZE, shuffle=True)
         val_loader = DataLoader(TensorDataset(val_data), batch_size=cfg.BATCH_SIZE, shuffle=False)
-        mse, mae = train_one_model(train_loader, val_loader)
+        mse, mae, _ = train_one(train_loader, val_loader)
         mse_list.append(mse)
         mae_list.append(mae)
         print(f"MSE={mse:.5f}, MAE={mae:.5f}")
@@ -285,9 +300,9 @@ for n_train in cfg.SAMPLE_SIZES:
     })
 
 # ----------------------------------------------
-# 7. ВИЗУАЛИЗАЦИЯ
+# 6. ВИЗУАЛИЗАЦИЯ
 # ----------------------------------------------
-input_size = cfg.IN_CHANNELS * cfg.IMG_HEIGHT * cfg.IMG_WIDTH
+input_size = cfg.IN_CHANNELS * cfg.IMG_SIZE * cfg.IMG_SIZE
 compression = input_size / cfg.LATENT_DIM
 print(f"\n📦 Сжатие: {compression:.1f}x (вход {input_size} -> латент {cfg.LATENT_DIM})")
 
@@ -298,23 +313,24 @@ plt.errorbar(n_vals, [r['mse_mean'] for r in results], yerr=[r['mse_std'] for r 
 plt.xlabel('Размер выборки')
 plt.ylabel('MSE')
 plt.grid(True)
-plt.title('Среднеквадратичная ошибка')
+plt.title('MSE на валидации')
 
 plt.subplot(1,2,2)
 plt.errorbar(n_vals, [r['mae_mean'] for r in results], yerr=[r['mae_std'] for r in results], marker='s', capsize=5)
 plt.xlabel('Размер выборки')
 plt.ylabel('MAE')
 plt.grid(True)
-plt.title('Средняя абсолютная ошибка')
+plt.title('MAE на валидации')
 plt.tight_layout()
-plt.savefig(os.path.join(cfg.OUTPUT_DIR, 'quality_vs_samples.png'), dpi=150)
+plt.savefig(os.path.join(cfg.OUTPUT_DIR, 'quality.png'), dpi=150)
 plt.show()
 
 # ----------------------------------------------
-# 8. ПРИМЕР ВОССТАНОВЛЕНИЯ
+# 7. ПРИМЕР ВОССТАНОВЛЕНИЯ
 # ----------------------------------------------
 print("\n🎨 Демонстрация восстановления...")
-n_max = min(max(cfg.SAMPLE_SIZES),total)
+# Обучим финальную модель намаксимальной выборке
+n_max = min(max(cfg.SAMPLE_SIZES), total)
 idx = np.random.permutation(total)[:n_max + int(n_max * cfg.VAL_SPLIT)]
 subset = full_data[idx]
 n_val = int(len(subset) * cfg.VAL_SPLIT)
@@ -323,7 +339,7 @@ val_data = subset[:n_val]
 train_loader = DataLoader(TensorDataset(train_data), batch_size=cfg.BATCH_SIZE, shuffle=True)
 val_loader = DataLoader(TensorDataset(val_data), batch_size=cfg.BATCH_SIZE, shuffle=False)
 
-final_model = Autoencoder().to(cfg.DEVICE)
+final_model = TinyAutoencoder().to(cfg.DEVICE)
 optimizer = torch.optim.Adam(final_model.parameters(), lr=1e-3)
 for epoch in range(cfg.EPOCHS):
     final_model.train()
@@ -351,9 +367,8 @@ with torch.no_grad():
     plt.title('Восстановленный')
     plt.axis('off')
     plt.suptitle(f'Сжатие {compression:.1f}x')
-    plt.savefig(os.path.join(cfg.OUTPUT_DIR, 'reconstruction_example.png'), dpi=150)
+    plt.savefig(os.path.join(cfg.OUTPUT_DIR, 'reconstruction.png'), dpi=150)
     plt.show()
 
-print(f"\n✅ Результаты сохранены в '{cfg.OUTPUT_DIR}'")
-print(f"📊 Источник данных: {data_source}")
+print(f"\n✅ Результаты в '{cfg.OUTPUT_DIR}'")
 print("🏁 Исследование завершено!")
